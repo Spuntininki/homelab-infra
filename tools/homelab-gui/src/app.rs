@@ -1,0 +1,676 @@
+use crate::command::{ActionState, BuiltCommand, ParamValue, build_command};
+use crate::config::{AppConfig, ExecutionMode, default_config_path, load_config_from, save_config_to};
+use crate::runner::{CommandRunner, RunnerEvent};
+use crate::schema::{ACTIONS, ActionCategory, ActionDef, ParamKind, actions_for_category};
+use crate::tunnel::{TunnelManager, TunnelStatus};
+use eframe::egui;
+use std::collections::HashMap;
+use std::collections::VecDeque;
+
+const MAX_LOG_LINES: usize = 5_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogKind {
+    Info,
+    Stdout,
+    Stderr,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+struct LogEntry {
+    kind: LogKind,
+    text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunBadge {
+    Idle,
+    Running,
+    Succeeded(i32),
+    Failed(Option<i32>),
+    Cancelled,
+}
+
+struct PendingConfirmation {
+    action: &'static ActionDef,
+    built: BuiltCommand,
+    warning: &'static str,
+}
+
+/// Main desktop GUI state implementing `eframe::App`.
+pub struct HomelabApp {
+    config: AppConfig,
+    config_notice: Option<(bool, String)>,
+    selected_category: ActionCategory,
+    selected_target: &'static str,
+    action_states: HashMap<&'static str, ActionState>,
+    runner: CommandRunner,
+    tunnel: TunnelManager,
+    logs: VecDeque<LogEntry>,
+    auto_scroll: bool,
+    run_badge: RunBadge,
+    validation_error: Option<String>,
+    pending_confirmation: Option<PendingConfirmation>,
+}
+
+impl HomelabApp {
+    /// Creates the GUI application and loads non-secret preferences from `~/.config/homelab-gui/config.toml`.
+    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        let (config, config_notice) = match default_config_path() {
+            Some(path) => match load_config_from(&path) {
+                Ok(cfg) => (cfg, None),
+                Err(err) => (AppConfig::default(), Some((true, err))),
+            },
+            None => (AppConfig::default(), None),
+        };
+
+        let mut action_states = HashMap::new();
+        for action in ACTIONS {
+            action_states.insert(action.target, ActionState::new(action));
+        }
+
+        Self {
+            config,
+            config_notice,
+            selected_category: ActionCategory::Cluster,
+            selected_target: "status",
+            action_states,
+            runner: CommandRunner::new(),
+            tunnel: TunnelManager::new(),
+            logs: VecDeque::with_capacity(256),
+            auto_scroll: true,
+            run_badge: RunBadge::Idle,
+            validation_error: None,
+            pending_confirmation: None,
+        }
+    }
+
+    fn current_action(&self) -> &'static ActionDef {
+        ACTIONS
+            .iter()
+            .find(|a| a.target == self.selected_target)
+            .unwrap_or(&ACTIONS[0])
+    }
+
+    fn push_log(&mut self, kind: LogKind, text: impl Into<String>) {
+        if self.logs.len() >= MAX_LOG_LINES {
+            self.logs.pop_front();
+        }
+        self.logs.push_back(LogEntry {
+            kind,
+            text: text.into(),
+        });
+    }
+
+    fn drain_background_events(&mut self) {
+        self.tunnel.poll();
+        for event in self.runner.poll() {
+            match event {
+                RunnerEvent::OutputLine { is_stderr, text } => {
+                    let kind = if is_stderr {
+                        LogKind::Stderr
+                    } else {
+                        LogKind::Stdout
+                    };
+                    self.push_log(kind, text);
+                }
+                RunnerEvent::Finished {
+                    exit_code,
+                    cancelled,
+                } => {
+                    if cancelled {
+                        self.run_badge = RunBadge::Cancelled;
+                        self.push_log(LogKind::Info, "--- Command cancelled by user ---");
+                    } else if exit_code == Some(0) {
+                        self.run_badge = RunBadge::Succeeded(0);
+                        self.push_log(LogKind::Info, "--- Command finished (exit 0) ---");
+                    } else {
+                        self.run_badge = RunBadge::Failed(exit_code);
+                        let code_str = exit_code
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "signal".to_owned());
+                        self.push_log(
+                            LogKind::Error,
+                            format!("--- Command failed (exit {code_str}) ---"),
+                        );
+                    }
+                }
+                RunnerEvent::FailedToStart(msg) => {
+                    self.run_badge = RunBadge::Failed(None);
+                    self.push_log(LogKind::Error, format!("Error: {msg}"));
+                }
+            }
+        }
+    }
+
+    fn trigger_action(&mut self, action: &'static ActionDef, ctx: &egui::Context) {
+        self.validation_error = None;
+        let Some(state) = self.action_states.get(action.target) else {
+            return;
+        };
+
+        let built = match build_command(action, state, &self.config) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                self.validation_error = Some(err);
+                return;
+            }
+        };
+
+        if let Some(warning) = action.destructive_warning {
+            self.pending_confirmation = Some(PendingConfirmation {
+                action,
+                built,
+                warning,
+            });
+            return;
+        }
+
+        self.execute_built_command(built, ctx);
+    }
+
+    fn execute_built_command(&mut self, built: BuiltCommand, ctx: &egui::Context) {
+        self.push_log(LogKind::Info, format!("$ {}", built.display_command));
+        match self.runner.start(&built, Some(ctx.clone())) {
+            Ok(()) => {
+                self.run_badge = RunBadge::Running;
+                self.validation_error = None;
+            }
+            Err(err) => {
+                self.run_badge = RunBadge::Failed(None);
+                self.validation_error = Some(err.clone());
+                self.push_log(LogKind::Error, err);
+            }
+        }
+    }
+
+    fn save_config(&mut self) {
+        let Some(path) = default_config_path() else {
+            self.config_notice = Some((true, "Could not resolve XDG config directory.".to_owned()));
+            return;
+        };
+        match save_config_to(&path, &self.config) {
+            Ok(()) => {
+                self.config_notice = Some((false, format!("Saved to {}", path.display())));
+            }
+            Err(err) => {
+                self.config_notice = Some((true, err));
+            }
+        }
+    }
+
+    fn render_top_connection_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("connection_bar").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Mode:");
+                ui.selectable_value(&mut self.config.mode, ExecutionMode::RemoteSsh, "Remote (SSH)");
+                ui.selectable_value(&mut self.config.mode, ExecutionMode::Local, "Local");
+                ui.separator();
+
+                match self.config.mode {
+                    ExecutionMode::RemoteSsh => {
+                        ui.label("SSH Host:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.config.ssh_host)
+                                .desired_width(170.0)
+                                .hint_text("root@homelab or alias"),
+                        );
+                        ui.label("Remote Repo:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.config.remote_repo_path)
+                                .desired_width(190.0)
+                                .hint_text("/opt/homelab-infra"),
+                        );
+                    }
+                    ExecutionMode::Local => {
+                        ui.label("Local Repo:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.config.local_repo_path)
+                                .desired_width(340.0)
+                                .hint_text("/path/to/homelab-infra"),
+                        );
+                    }
+                }
+
+                if ui.button("Save Profile").clicked() {
+                    self.save_config();
+                }
+
+                if let Some((is_err, msg)) = &self.config_notice {
+                    let color = if *is_err {
+                        egui::Color32::LIGHT_RED
+                    } else {
+                        egui::Color32::LIGHT_GREEN
+                    };
+                    ui.colored_label(color, msg);
+                }
+            });
+
+            ui.separator();
+
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("SSH Tunnel:");
+                ui.label("Local Port");
+                ui.add(egui::DragValue::new(&mut self.config.tunnel_local_port).range(1..=65535));
+                ui.label("-> Target");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.config.tunnel_remote_host)
+                        .desired_width(105.0)
+                        .hint_text("127.0.0.1"),
+                );
+                ui.label(":");
+                ui.add(egui::DragValue::new(&mut self.config.tunnel_remote_port).range(1..=65535));
+
+                let tunnel_active = matches!(self.tunnel.status(), TunnelStatus::Active { .. });
+                if tunnel_active {
+                    if ui.button("Stop Tunnel").clicked() {
+                        self.tunnel.stop();
+                    }
+                } else if ui.button("Start Tunnel").clicked() {
+                    let host = self.config.ssh_host.clone();
+                    let local_port = self.config.tunnel_local_port;
+                    let remote_host = self.config.tunnel_remote_host.clone();
+                    let remote_port = self.config.tunnel_remote_port;
+                    self.tunnel.start(
+                        &host,
+                        local_port,
+                        &remote_host,
+                        remote_port,
+                        Some(ui.ctx().clone()),
+                    );
+                }
+
+                match self.tunnel.status() {
+                    TunnelStatus::Stopped => {
+                        ui.colored_label(egui::Color32::GRAY, "● Stopped");
+                    }
+                    TunnelStatus::Active { pid, forward_spec } => {
+                        ui.colored_label(
+                            egui::Color32::LIGHT_GREEN,
+                            format!("● Active ({forward_spec}, pid {pid})"),
+                        );
+                    }
+                    TunnelStatus::Error(err) => {
+                        ui.colored_label(egui::Color32::LIGHT_RED, format!("● Error: {err}"));
+                    }
+                }
+            });
+            ui.add_space(4.0);
+        });
+    }
+
+    fn render_sidebar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::left("action_sidebar")
+            .resizable(true)
+            .default_size(230.0)
+            .min_size(190.0)
+            .show(ui, |ui| {
+                ui.add_space(6.0);
+                ui.heading("Operations");
+                ui.separator();
+
+                for &category in ActionCategory::ALL {
+                    let is_selected_cat = self.selected_category == category;
+                    let label = if category == ActionCategory::DangerZone {
+                        egui::RichText::new(category.label()).color(egui::Color32::from_rgb(240, 115, 115))
+                    } else {
+                        egui::RichText::new(category.label())
+                    };
+                    if ui.selectable_label(is_selected_cat, label).clicked() {
+                        self.selected_category = category;
+                        if let Some(first) = actions_for_category(category).next() {
+                            self.selected_target = first.target;
+                            self.validation_error = None;
+                        }
+                    }
+                }
+
+                ui.separator();
+                ui.label(egui::RichText::new(self.selected_category.label()).strong());
+                ui.add_space(4.0);
+
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for action in actions_for_category(self.selected_category) {
+                        let selected = self.selected_target == action.target;
+                        let title = if action.destructive_warning.is_some() {
+                            egui::RichText::new(format!("{}  [{}]", action.title, action.target))
+                                .color(egui::Color32::from_rgb(245, 150, 120))
+                        } else {
+                            egui::RichText::new(format!("{}  [{}]", action.title, action.target))
+                        };
+                        if ui.selectable_label(selected, title).clicked() {
+                            self.selected_target = action.target;
+                            self.validation_error = None;
+                        }
+                    }
+                });
+            });
+    }
+
+    fn render_output_panel(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("output_panel")
+            .resizable(true)
+            .default_size(260.0)
+            .min_size(150.0)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong("Live Output");
+                    match self.run_badge {
+                        RunBadge::Idle => {
+                            ui.colored_label(egui::Color32::GRAY, "● Idle");
+                        }
+                        RunBadge::Running => {
+                            ui.spinner();
+                            ui.colored_label(egui::Color32::YELLOW, "Running...");
+                        }
+                        RunBadge::Succeeded(code) => {
+                            ui.colored_label(egui::Color32::LIGHT_GREEN, format!("● Success ({code})"));
+                        }
+                        RunBadge::Failed(code) => {
+                            let label = code
+                                .map(|c| format!("● Failed ({c})"))
+                                .unwrap_or_else(|| "● Failed".to_owned());
+                            ui.colored_label(egui::Color32::LIGHT_RED, label);
+                        }
+                        RunBadge::Cancelled => {
+                            ui.colored_label(egui::Color32::from_rgb(255, 180, 90), "● Cancelled");
+                        }
+                    }
+
+                    ui.separator();
+                    ui.checkbox(&mut self.auto_scroll, "Auto-scroll");
+
+                    if self.runner.is_running() && ui.button("Stop").clicked() {
+                        self.runner.cancel();
+                    }
+
+                    if ui.button("Copy Output").clicked() {
+                        let text = self
+                            .logs
+                            .iter()
+                            .map(|entry| entry.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        ui.ctx().copy_text(text);
+                    }
+
+                    if ui.button("Clear").clicked() {
+                        self.logs.clear();
+                    }
+
+                    ui.label(
+                        egui::RichText::new(format!("{} lines", self.logs.len()))
+                            .weak()
+                            .small(),
+                    );
+                });
+                ui.separator();
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(self.auto_scroll)
+                    .show(ui, |ui| {
+                        for entry in &self.logs {
+                            let color = match entry.kind {
+                                LogKind::Info => egui::Color32::from_rgb(130, 195, 255),
+                                LogKind::Stdout => ui.visuals().text_color(),
+                                LogKind::Stderr => egui::Color32::from_rgb(245, 185, 110),
+                                LogKind::Error => egui::Color32::LIGHT_RED,
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&entry.text).monospace().color(color),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
+            });
+    }
+
+    fn render_action_workspace(&mut self, ui: &mut egui::Ui) {
+        let action = self.current_action();
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.heading(action.title);
+                    ui.label(
+                        egui::RichText::new(format!("make {}", action.target))
+                            .monospace()
+                            .strong(),
+                    );
+                    if action.streaming {
+                        ui.colored_label(egui::Color32::LIGHT_BLUE, "[Streaming]");
+                    }
+                    if action.destructive_warning.is_some() {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(245, 130, 110),
+                            "[Confirmation Required]",
+                        );
+                    }
+                });
+
+                ui.label(action.description);
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                if let Some(state) = self.action_states.get_mut(action.target) {
+                    egui::Grid::new("action_params_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 8.0])
+                        .show(ui, |ui| {
+                            for param in action.params {
+                                let label_text = if param.required {
+                                    format!("{} *", param.label)
+                                } else {
+                                    param.label.to_owned()
+                                };
+                                ui.label(label_text).on_hover_text(param.help);
+
+                                let Some(val) = state.values.get_mut(param.key) else {
+                                    ui.end_row();
+                                    continue;
+                                };
+
+                                match (param.kind, val) {
+                                    (ParamKind::Text { placeholder }, ParamValue::Text(buf)) => {
+                                        ui.add(
+                                            egui::TextEdit::singleline(buf)
+                                                .desired_width(340.0)
+                                                .hint_text(placeholder),
+                                        )
+                                        .on_hover_text(param.help);
+                                    }
+                                    (ParamKind::SecretText { placeholder }, ParamValue::Text(buf)) => {
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(buf)
+                                                    .desired_width(280.0)
+                                                    .hint_text(placeholder)
+                                                    .password(!state.reveal_secrets),
+                                            )
+                                            .on_hover_text(param.help);
+                                            let toggle =
+                                                if state.reveal_secrets { "Hide" } else { "Show" };
+                                            if ui.button(toggle).clicked() {
+                                                state.reveal_secrets = !state.reveal_secrets;
+                                            }
+                                        });
+                                    }
+                                    (ParamKind::Numeric { min, max, .. }, ParamValue::Number(num)) => {
+                                        ui.add(egui::DragValue::new(num).range(min..=max))
+                                            .on_hover_text(param.help);
+                                    }
+                                    (ParamKind::Bool { .. }, ParamValue::Bool(checked)) => {
+                                        ui.checkbox(checked, param.help);
+                                    }
+                                    (ParamKind::Select { options, .. }, ParamValue::Text(selected)) => {
+                                        egui::ComboBox::from_id_salt((action.target, param.key))
+                                            .selected_text(selected.as_str())
+                                            .show_ui(ui, |ui| {
+                                                for &opt in options {
+                                                    ui.selectable_value(
+                                                        selected,
+                                                        opt.to_owned(),
+                                                        opt,
+                                                    );
+                                                }
+                                            });
+                                    }
+                                    _ => {}
+                                }
+                                ui.end_row();
+                            }
+
+                            if action.supports_extra_args {
+                                ui.label("Extra ARGS").on_hover_text(
+                                    "Optional additional CLI flags/tokens appended to ARGS.",
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.extra_args)
+                                        .desired_width(340.0)
+                                        .hint_text("optional extra make ARGS"),
+                                );
+                                ui.end_row();
+                            }
+                        });
+                }
+
+                ui.add_space(10.0);
+
+                if let Some(state) = self.action_states.get(action.target) {
+                    match build_command(action, state, &self.config) {
+                        Ok(preview) => {
+                            ui.label(
+                                egui::RichText::new(format!("Preview: {}", preview.display_command))
+                                    .monospace()
+                                    .weak()
+                                    .small(),
+                            );
+                        }
+                        Err(reason) => {
+                            ui.label(
+                                egui::RichText::new(format!("Pending input: {reason}"))
+                                    .weak()
+                                    .small(),
+                            );
+                        }
+                    }
+                }
+
+                if let Some(err) = &self.validation_error {
+                    ui.add_space(4.0);
+                    ui.colored_label(egui::Color32::LIGHT_RED, err);
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let is_running = self.runner.is_running();
+                    let run_label = if action.destructive_warning.is_some() {
+                        format!("Run {}...", action.target)
+                    } else {
+                        format!("Run {}", action.target)
+                    };
+
+                    let run_btn = if action.destructive_warning.is_some() {
+                        egui::Button::new(
+                            egui::RichText::new(run_label).color(egui::Color32::WHITE),
+                        )
+                        .fill(egui::Color32::from_rgb(165, 45, 45))
+                    } else {
+                        egui::Button::new(run_label)
+                    };
+
+                    if ui.add_enabled(!is_running, run_btn).clicked() {
+                        self.trigger_action(action, ui.ctx());
+                    }
+
+                    if is_running && ui.button("Stop Running Command").clicked() {
+                        self.runner.cancel();
+                    }
+                });
+            });
+        });
+    }
+
+    fn render_confirmation_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_confirmation.take() else {
+            return;
+        };
+
+        let mut keep_open = true;
+        let mut confirmed = false;
+
+        let response = egui::Modal::new(egui::Id::unique("confirm_destructive_modal")).show(ctx, |ui| {
+            ui.set_max_width(480.0);
+            ui.heading(
+                egui::RichText::new(format!("Confirm `{}`", pending.action.target))
+                    .color(egui::Color32::from_rgb(245, 130, 110)),
+            );
+            ui.add_space(6.0);
+            ui.label(pending.warning);
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("Command to execute:").strong());
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&pending.built.display_command)
+                        .monospace()
+                        .small(),
+                )
+                .wrap(),
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    keep_open = false;
+                }
+                let confirm_btn = egui::Button::new(
+                    egui::RichText::new("Confirm & Execute").color(egui::Color32::WHITE),
+                )
+                .fill(egui::Color32::from_rgb(175, 45, 45));
+                if ui.add(confirm_btn).clicked() {
+                    confirmed = true;
+                    keep_open = false;
+                }
+            });
+        });
+
+        if response.should_close() {
+            keep_open = false;
+        }
+
+        if confirmed {
+            self.execute_built_command(pending.built, ctx);
+        } else if keep_open {
+            self.pending_confirmation = Some(pending);
+        }
+    }
+}
+
+impl eframe::App for HomelabApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_background_events();
+        if self.runner.is_running() || matches!(self.tunnel.status(), TunnelStatus::Active { .. }) {
+            // Periodic poll ensures unexpected child/tunnel exits are surfaced promptly even between log lines.
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.render_top_connection_bar(ui);
+        self.render_sidebar(ui);
+        self.render_output_panel(ui);
+        self.render_action_workspace(ui);
+        self.render_confirmation_modal(ui.ctx());
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.runner.cancel();
+        self.tunnel.stop();
+    }
+}
