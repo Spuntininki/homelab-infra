@@ -1,3 +1,4 @@
+use crate::askpass::AskpassBroker;
 use crate::command::BuiltCommand;
 use eframe::egui;
 use std::io::{BufRead, BufReader, Read};
@@ -45,8 +46,14 @@ impl CommandRunner {
 
     /// Spawns `built` in its own Unix process group and streams stdout/stderr via `mpsc`.
     ///
-    /// Pass `egui_ctx` so reader/waiter threads wake the UI immediately on new lines or completion.
-    pub fn start(&mut self, built: &BuiltCommand, egui_ctx: Option<egui::Context>) -> Result<(), String> {
+    /// Pass `askpass` so `ssh` commands prompt in-app instead of hanging on `/dev/tty`, and pass
+    /// `egui_ctx` so reader/waiter threads wake the UI immediately on new lines or completion.
+    pub fn start(
+        &mut self,
+        built: &BuiltCommand,
+        askpass: Option<&AskpassBroker>,
+        egui_ctx: Option<egui::Context>,
+    ) -> Result<(), String> {
         if self.active.is_some() {
             return Err("A command is already running. Stop it before starting another.".to_owned());
         }
@@ -58,6 +65,12 @@ impl CommandRunner {
             .stderr(Stdio::piped())
             // Isolate into its own process group so Stop kills `make` and child processes (`kubectl logs -f`, `ssh`).
             .process_group(0);
+
+        if built.program == "ssh"
+            && let Some(broker) = askpass
+        {
+            broker.apply_to_command(&mut cmd);
+        }
 
         if let Some(cwd) = &built.cwd {
             cmd.current_dir(cwd);
@@ -233,7 +246,7 @@ mod tests {
             display_command: "sh ...".to_owned(),
         };
 
-        runner.start(&cmd, None).expect("command should start");
+        runner.start(&cmd, None, None).expect("command should start");
         assert!(runner.is_running());
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -272,7 +285,7 @@ mod tests {
             display_command: "sleep 30".to_owned(),
         };
 
-        runner.start(&cmd, None).expect("sleep should start");
+        runner.start(&cmd, None, None).expect("sleep should start");
         thread::sleep(Duration::from_millis(50));
         runner.cancel();
 

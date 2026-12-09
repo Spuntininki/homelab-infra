@@ -1,11 +1,11 @@
+use crate::askpass::{AskpassBroker, AskpassRequest};
 use crate::command::{ActionState, BuiltCommand, ParamValue, build_command};
 use crate::config::{AppConfig, ExecutionMode, default_config_path, load_config_from, save_config_to};
 use crate::runner::{CommandRunner, RunnerEvent};
 use crate::schema::{ACTIONS, ActionCategory, ActionDef, ParamKind, actions_for_category};
 use crate::tunnel::{TunnelManager, TunnelStatus};
 use eframe::egui;
-use std::collections::HashMap;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 const MAX_LOG_LINES: usize = 5_000;
 
@@ -47,6 +47,11 @@ pub struct HomelabApp {
     action_states: HashMap<&'static str, ActionState>,
     runner: CommandRunner,
     tunnel: TunnelManager,
+    askpass: Option<AskpassBroker>,
+    askpass_queue: VecDeque<AskpassRequest>,
+    askpass_input: String,
+    askpass_reveal: bool,
+    askpass_focus_requested: bool,
     logs: VecDeque<LogEntry>,
     auto_scroll: bool,
     run_badge: RunBadge,
@@ -56,13 +61,25 @@ pub struct HomelabApp {
 
 impl HomelabApp {
     /// Creates the GUI application and loads non-secret preferences from `~/.config/homelab-gui/config.toml`.
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let (config, config_notice) = match default_config_path() {
             Some(path) => match load_config_from(&path) {
                 Ok(cfg) => (cfg, None),
                 Err(err) => (AppConfig::default(), Some((true, err))),
             },
             None => (AppConfig::default(), None),
+        };
+
+        let mut logs = VecDeque::with_capacity(256);
+        let askpass = match AskpassBroker::start(cc.egui_ctx.clone()) {
+            Ok(broker) => Some(broker),
+            Err(err) => {
+                logs.push_back(LogEntry {
+                    kind: LogKind::Error,
+                    text: format!("SSH askpass disabled: {err}"),
+                });
+                None
+            }
         };
 
         let mut action_states = HashMap::new();
@@ -78,7 +95,12 @@ impl HomelabApp {
             action_states,
             runner: CommandRunner::new(),
             tunnel: TunnelManager::new(),
-            logs: VecDeque::with_capacity(256),
+            askpass,
+            askpass_queue: VecDeque::new(),
+            askpass_input: String::new(),
+            askpass_reveal: false,
+            askpass_focus_requested: false,
+            logs,
             auto_scroll: true,
             run_badge: RunBadge::Idle,
             validation_error: None,
@@ -105,6 +127,17 @@ impl HomelabApp {
 
     fn drain_background_events(&mut self) {
         self.tunnel.poll();
+        if let Some(broker) = &self.askpass {
+            let was_empty = self.askpass_queue.is_empty();
+            for req in broker.poll_requests() {
+                self.askpass_queue.push_back(req);
+            }
+            if was_empty && !self.askpass_queue.is_empty() {
+                self.askpass_input.clear();
+                self.askpass_reveal = false;
+                self.askpass_focus_requested = false;
+            }
+        }
         for event in self.runner.poll() {
             match event {
                 RunnerEvent::OutputLine { is_stderr, text } => {
@@ -172,7 +205,10 @@ impl HomelabApp {
 
     fn execute_built_command(&mut self, built: BuiltCommand, ctx: &egui::Context) {
         self.push_log(LogKind::Info, format!("$ {}", built.display_command));
-        match self.runner.start(&built, Some(ctx.clone())) {
+        match self
+            .runner
+            .start(&built, self.askpass.as_ref(), Some(ctx.clone()))
+        {
             Ok(()) => {
                 self.run_badge = RunBadge::Running;
                 self.validation_error = None;
@@ -263,8 +299,11 @@ impl HomelabApp {
                 ui.label(":");
                 ui.add(egui::DragValue::new(&mut self.config.tunnel_remote_port).range(1..=65535));
 
-                let tunnel_active = matches!(self.tunnel.status(), TunnelStatus::Active { .. });
-                if tunnel_active {
+                let tunnel_running = matches!(
+                    self.tunnel.status(),
+                    TunnelStatus::Connecting { .. } | TunnelStatus::Active { .. }
+                );
+                if tunnel_running {
                     if ui.button("Stop Tunnel").clicked() {
                         self.tunnel.stop();
                     }
@@ -278,6 +317,7 @@ impl HomelabApp {
                         local_port,
                         &remote_host,
                         remote_port,
+                        self.askpass.as_ref(),
                         Some(ui.ctx().clone()),
                     );
                 }
@@ -285,6 +325,13 @@ impl HomelabApp {
                 match self.tunnel.status() {
                     TunnelStatus::Stopped => {
                         ui.colored_label(egui::Color32::GRAY, "● Stopped");
+                    }
+                    TunnelStatus::Connecting { pid, forward_spec } => {
+                        ui.spinner();
+                        ui.colored_label(
+                            egui::Color32::YELLOW,
+                            format!("Connecting ({forward_spec}, pid {pid})..."),
+                        );
                     }
                     TunnelStatus::Active { pid, forward_spec } => {
                         ui.colored_label(
@@ -650,12 +697,94 @@ impl HomelabApp {
             self.pending_confirmation = Some(pending);
         }
     }
+
+    fn render_askpass_modal(&mut self, ctx: &egui::Context) {
+        let Some(req) = self.askpass_queue.pop_front() else {
+            return;
+        };
+
+        let is_yes_no = req.is_yes_no_prompt();
+        let mut answer: Option<Option<String>> = None;
+
+        let response = egui::Modal::new(egui::Id::unique("ssh_askpass_modal")).show(ctx, |ui| {
+            ui.set_max_width(460.0);
+            ui.heading("SSH Authentication");
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(egui::RichText::new(&req.prompt).monospace()).wrap());
+            ui.add_space(8.0);
+
+            if is_yes_no {
+                ui.horizontal(|ui| {
+                    if ui.button("Yes").clicked() {
+                        answer = Some(Some("yes".to_owned()));
+                    }
+                    if ui.button("No").clicked() {
+                        answer = Some(Some("no".to_owned()));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(None);
+                    }
+                });
+            } else {
+                let mut enter_pressed = false;
+                ui.horizontal(|ui| {
+                    let input_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.askpass_input)
+                            .desired_width(300.0)
+                            .password(!self.askpass_reveal),
+                    );
+                    if !self.askpass_focus_requested {
+                        input_resp.request_focus();
+                        self.askpass_focus_requested = true;
+                    }
+                    if input_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        enter_pressed = true;
+                    }
+                    let toggle = if self.askpass_reveal { "Hide" } else { "Show" };
+                    if ui.button(toggle).clicked() {
+                        self.askpass_reveal = !self.askpass_reveal;
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(None);
+                    }
+                    if ui.button("Submit").clicked() || enter_pressed {
+                        answer = Some(Some(std::mem::take(&mut self.askpass_input)));
+                    }
+                });
+            }
+        });
+
+        if response.should_close() && answer.is_none() {
+            answer = Some(None);
+        }
+
+        match answer {
+            Some(reply) => {
+                self.askpass_input.clear();
+                self.askpass_reveal = false;
+                self.askpass_focus_requested = false;
+                req.respond(reply);
+            }
+            None => {
+                self.askpass_queue.push_front(req);
+            }
+        }
+    }
 }
 
 impl eframe::App for HomelabApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_background_events();
-        if self.runner.is_running() || matches!(self.tunnel.status(), TunnelStatus::Active { .. }) {
+        if self.runner.is_running()
+            || matches!(
+                self.tunnel.status(),
+                TunnelStatus::Connecting { .. } | TunnelStatus::Active { .. }
+            )
+        {
             // Periodic poll ensures unexpected child/tunnel exits are surfaced promptly even between log lines.
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
@@ -667,9 +796,14 @@ impl eframe::App for HomelabApp {
         self.render_output_panel(ui);
         self.render_action_workspace(ui);
         self.render_confirmation_modal(ui.ctx());
+        self.render_askpass_modal(ui.ctx());
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        while let Some(req) = self.askpass_queue.pop_front() {
+            req.respond(None);
+        }
+        self.askpass_input.clear();
         self.runner.cancel();
         self.tunnel.stop();
     }

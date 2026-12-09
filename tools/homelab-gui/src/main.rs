@@ -1,4 +1,5 @@
 mod app;
+mod askpass;
 mod command;
 mod config;
 mod runner;
@@ -9,6 +10,10 @@ use app::HomelabApp;
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    if let Some(exit_code) = askpass::maybe_run_helper_from_env() {
+        std::process::exit(exit_code);
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1120.0, 760.0])
