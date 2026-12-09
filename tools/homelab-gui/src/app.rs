@@ -1,6 +1,7 @@
 use crate::askpass::{AskpassBroker, AskpassRequest};
 use crate::command::{ActionState, BuiltCommand, ParamValue, build_command};
 use crate::config::{AppConfig, ExecutionMode, default_config_path, load_config_from, save_config_to};
+use crate::icon;
 use crate::runner::{CommandRunner, RunnerEvent};
 use crate::schema::{ACTIONS, ActionCategory, ActionDef, ParamKind, actions_for_category};
 use crate::tunnel::{TunnelManager, TunnelStatus};
@@ -52,6 +53,7 @@ pub struct HomelabApp {
     askpass_input: String,
     askpass_reveal: bool,
     askpass_focus_requested: bool,
+    brand_logo: egui::TextureHandle,
     logs: VecDeque<LogEntry>,
     auto_scroll: bool,
     run_badge: RunBadge,
@@ -87,6 +89,16 @@ impl HomelabApp {
             action_states.insert(action.target, ActionState::new(action));
         }
 
+        let icon_data = icon::app_icon_data();
+        let brand_logo = cc.egui_ctx.load_texture(
+            "homelab_brand_logo",
+            egui::ColorImage::from_rgba_unmultiplied(
+                [icon_data.width as usize, icon_data.height as usize],
+                &icon_data.rgba,
+            ),
+            egui::TextureOptions::LINEAR,
+        );
+
         Self {
             config,
             config_notice,
@@ -100,6 +112,7 @@ impl HomelabApp {
             askpass_input: String::new(),
             askpass_reveal: false,
             askpass_focus_requested: false,
+            brand_logo,
             logs,
             auto_scroll: true,
             run_badge: RunBadge::Idle,
@@ -355,7 +368,10 @@ impl HomelabApp {
             .min_size(190.0)
             .show(ui, |ui| {
                 ui.add_space(6.0);
-                ui.heading("Operations");
+                ui.horizontal(|ui| {
+                    ui.image((self.brand_logo.id(), egui::vec2(26.0, 26.0)));
+                    ui.heading("Operations");
+                });
                 ui.separator();
 
                 for &category in ActionCategory::ALL {

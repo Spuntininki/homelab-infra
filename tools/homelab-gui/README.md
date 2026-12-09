@@ -8,6 +8,12 @@ Native Linux desktop GUI built with `eframe` (`egui`) for running `Makefile` hom
 cargo run --manifest-path tools/homelab-gui/Cargo.toml
 ```
 
+On Wayland desktops (e.g. KDE Plasma, GNOME), register the custom SVG icon and `.desktop` launcher once so the compositor displays the app icon in the titlebar and taskbar:
+
+```bash
+cargo run --manifest-path tools/homelab-gui/Cargo.toml -- --install-desktop
+```
+
 Or build a release binary:
 
 ```bash
