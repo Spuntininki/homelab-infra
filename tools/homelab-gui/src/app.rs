@@ -53,6 +53,10 @@ pub struct HomelabApp {
     askpass_input: String,
     askpass_reveal: bool,
     askpass_focus_requested: bool,
+    sudo_prompt_pending: bool,
+    sudo_input: String,
+    sudo_reveal: bool,
+    sudo_focus_requested: bool,
     brand_logo: egui::TextureHandle,
     logs: VecDeque<LogEntry>,
     auto_scroll: bool,
@@ -112,6 +116,10 @@ impl HomelabApp {
             askpass_input: String::new(),
             askpass_reveal: false,
             askpass_focus_requested: false,
+            sudo_prompt_pending: false,
+            sudo_input: String::new(),
+            sudo_reveal: false,
+            sudo_focus_requested: false,
             brand_logo,
             logs,
             auto_scroll: true,
@@ -161,10 +169,18 @@ impl HomelabApp {
                     };
                     self.push_log(kind, text);
                 }
+                RunnerEvent::SudoPasswordRequested => {
+                    self.sudo_prompt_pending = true;
+                    self.sudo_input.clear();
+                    self.sudo_reveal = false;
+                    self.sudo_focus_requested = false;
+                }
                 RunnerEvent::Finished {
                     exit_code,
                     cancelled,
                 } => {
+                    self.sudo_prompt_pending = false;
+                    self.sudo_input.clear();
                     if cancelled {
                         self.run_badge = RunBadge::Cancelled;
                         self.push_log(LogKind::Info, "--- Command cancelled by user ---");
@@ -183,6 +199,8 @@ impl HomelabApp {
                     }
                 }
                 RunnerEvent::FailedToStart(msg) => {
+                    self.sudo_prompt_pending = false;
+                    self.sudo_input.clear();
                     self.run_badge = RunBadge::Failed(None);
                     self.push_log(LogKind::Error, format!("Error: {msg}"));
                 }
@@ -282,6 +300,10 @@ impl HomelabApp {
                         );
                     }
                 }
+
+                ui.checkbox(&mut self.config.use_sudo, "sudo").on_hover_text(
+                    "Run make with sudo (useful for non-root SSH users reading /etc/rancher/k3s/k3s.yaml or /var/lib/rancher/k3s/storage).",
+                );
 
                 if ui.button("Save Profile").clicked() {
                     self.save_config();
@@ -790,6 +812,64 @@ impl HomelabApp {
             }
         }
     }
+
+    fn render_sudo_modal(&mut self, ctx: &egui::Context) {
+        if !self.sudo_prompt_pending {
+            return;
+        }
+
+        let mut answer: Option<Option<String>> = None;
+
+        let response = egui::Modal::new(egui::Id::unique("sudo_password_modal")).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.heading("Sudo Authentication");
+            ui.add_space(6.0);
+            ui.label("Enter sudo password for the target host:");
+            ui.add_space(8.0);
+
+            let mut enter_pressed = false;
+            ui.horizontal(|ui| {
+                let input_resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.sudo_input)
+                        .desired_width(280.0)
+                        .password(!self.sudo_reveal),
+                );
+                if !self.sudo_focus_requested {
+                    input_resp.request_focus();
+                    self.sudo_focus_requested = true;
+                }
+                if input_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    enter_pressed = true;
+                }
+                let toggle = if self.sudo_reveal { "Hide" } else { "Show" };
+                if ui.button(toggle).clicked() {
+                    self.sudo_reveal = !self.sudo_reveal;
+                }
+            });
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    answer = Some(None);
+                }
+                if ui.button("Submit").clicked() || enter_pressed {
+                    answer = Some(Some(std::mem::take(&mut self.sudo_input)));
+                }
+            });
+        });
+
+        if response.should_close() && answer.is_none() {
+            answer = Some(None);
+        }
+
+        if let Some(reply) = answer {
+            self.sudo_prompt_pending = false;
+            self.sudo_input.clear();
+            self.sudo_reveal = false;
+            self.sudo_focus_requested = false;
+            self.runner.provide_sudo_password(reply);
+        }
+    }
 }
 
 impl eframe::App for HomelabApp {
@@ -813,6 +893,7 @@ impl eframe::App for HomelabApp {
         self.render_action_workspace(ui);
         self.render_confirmation_modal(ui.ctx());
         self.render_askpass_modal(ui.ctx());
+        self.render_sudo_modal(ui.ctx());
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -820,6 +901,9 @@ impl eframe::App for HomelabApp {
             req.respond(None);
         }
         self.askpass_input.clear();
+        self.sudo_prompt_pending = false;
+        self.sudo_input.clear();
+        self.runner.provide_sudo_password(None);
         self.runner.cancel();
         self.tunnel.stop();
     }

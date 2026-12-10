@@ -53,12 +53,16 @@ impl ActionState {
     }
 }
 
+/// Exact stderr marker emitted by `sudo -S -p` so the runner can trigger an in-app password prompt.
+pub const SUDO_PROMPT_MARKER: &str = "__HOMELAB_SUDO_PROMPT__";
+
 /// Fully constructed process invocation ready for execution, plus a secret-redacted display string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuiltCommand {
     pub program: String,
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
+    pub needs_stdin_prompt: bool,
     pub display_command: String,
 }
 
@@ -199,9 +203,14 @@ pub fn build_command(
                 return Err("Remote repo path is required in Remote (SSH) mode.".to_owned());
             }
 
-            let exec_remote_cmd = format_remote_make_command(remote_repo, action.target, &make_vars);
-            let display_remote_cmd =
-                format_remote_make_command(remote_repo, action.target, &display_make_vars);
+            let exec_remote_cmd =
+                format_remote_make_command(remote_repo, action.target, &make_vars, config.use_sudo);
+            let display_remote_cmd = format_remote_display_command(
+                remote_repo,
+                action.target,
+                &display_make_vars,
+                config.use_sudo,
+            );
 
             Ok(BuiltCommand {
                 program: "ssh".to_owned(),
@@ -212,6 +221,7 @@ pub fn build_command(
                     exec_remote_cmd,
                 ],
                 cwd: None,
+                needs_stdin_prompt: config.use_sudo,
                 display_command: format!("ssh {} {}", shell_quote(host), shell_quote(&display_remote_cmd)),
             })
         }
@@ -221,10 +231,10 @@ pub fn build_command(
                 return Err("Local repo path is required in Local mode.".to_owned());
             }
 
-            let mut args = vec![action.target.to_owned()];
+            let mut make_args = vec![action.target.to_owned()];
             let mut display_args = vec![action.target.to_owned()];
             for (k, v) in make_vars {
-                args.push(format!("{k}={v}"));
+                make_args.push(format!("{k}={v}"));
             }
             for (k, v) in display_make_vars {
                 display_args.push(format!("{k}={v}"));
@@ -236,22 +246,76 @@ pub fn build_command(
                 .collect::<Vec<_>>()
                 .join(" ");
 
-            Ok(BuiltCommand {
-                program: "make".to_owned(),
-                args,
-                cwd: Some(PathBuf::from(local_repo)),
-                display_command: format!("(cd {} && make {display_joined})", shell_quote(local_repo)),
-            })
+            if config.use_sudo {
+                let mut sh_args = vec![
+                    "-c".to_owned(),
+                    format!(
+                        "if sudo -n true 2>/dev/null; then exec sudo -n \"$@\" </dev/null; else exec sudo -S -p '{SUDO_PROMPT_MARKER}\n' \"$@\"; fi"
+                    ),
+                    "_".to_owned(),
+                    "make".to_owned(),
+                ];
+                sh_args.extend(make_args);
+                Ok(BuiltCommand {
+                    program: "sh".to_owned(),
+                    args: sh_args,
+                    cwd: Some(PathBuf::from(local_repo)),
+                    needs_stdin_prompt: true,
+                    display_command: format!(
+                        "(cd {} && sudo make {display_joined})",
+                        shell_quote(local_repo)
+                    ),
+                })
+            } else {
+                Ok(BuiltCommand {
+                    program: "make".to_owned(),
+                    args: make_args,
+                    cwd: Some(PathBuf::from(local_repo)),
+                    needs_stdin_prompt: false,
+                    display_command: format!("(cd {} && make {display_joined})", shell_quote(local_repo)),
+                })
+            }
         }
     }
 }
 
-fn format_remote_make_command(remote_repo: &str, target: &str, vars: &[(String, String)]) -> String {
+fn format_make_invocation(target: &str, vars: &[(String, String)]) -> String {
     let mut parts = vec!["make".to_owned(), shell_quote(target)];
     for (k, v) in vars {
         parts.push(format!("{}={}", shell_quote(k), shell_quote(v)));
     }
-    format!("cd {} && {}", shell_quote(remote_repo), parts.join(" "))
+    parts.join(" ")
+}
+
+fn format_remote_make_command(
+    remote_repo: &str,
+    target: &str,
+    vars: &[(String, String)],
+    use_sudo: bool,
+) -> String {
+    let make_cmd = format_make_invocation(target, vars);
+    if use_sudo {
+        format!(
+            "cd {} && if sudo -n true 2>/dev/null; then exec sudo -n {make_cmd} </dev/null; else exec sudo -S -p '{SUDO_PROMPT_MARKER}\n' {make_cmd}; fi",
+            shell_quote(remote_repo)
+        )
+    } else {
+        format!("cd {} && {make_cmd}", shell_quote(remote_repo))
+    }
+}
+
+fn format_remote_display_command(
+    remote_repo: &str,
+    target: &str,
+    vars: &[(String, String)],
+    use_sudo: bool,
+) -> String {
+    let make_cmd = format_make_invocation(target, vars);
+    if use_sudo {
+        format!("cd {} && sudo {make_cmd}", shell_quote(remote_repo))
+    } else {
+        format!("cd {} && {make_cmd}", shell_quote(remote_repo))
+    }
 }
 
 #[cfg(test)]
@@ -374,5 +438,34 @@ mod tests {
 
         let err = build_command(action, &state, &cfg).expect_err("empty host must fail");
         assert!(err.contains("SSH host"));
+    }
+
+    #[test]
+    fn remote_and_local_sudo_wrap_make_and_enable_stdin_prompt() {
+        let action = find_action("status");
+        let state = ActionState::new(action);
+
+        let remote_cfg = AppConfig {
+            mode: ExecutionMode::RemoteSsh,
+            ssh_host: "lukart@187.77.241.62".to_owned(),
+            remote_repo_path: "/opt/homelab-infra".to_owned(),
+            use_sudo: true,
+            ..AppConfig::default()
+        };
+        let remote_cmd = build_command(action, &state, &remote_cfg).expect("remote sudo builds");
+        assert!(remote_cmd.needs_stdin_prompt);
+        assert!(remote_cmd.args.last().unwrap().contains("sudo -S"));
+        assert!(remote_cmd.display_command.contains("sudo make status"));
+
+        let local_cfg = AppConfig {
+            mode: ExecutionMode::Local,
+            local_repo_path: "/tmp/repo".to_owned(),
+            use_sudo: true,
+            ..AppConfig::default()
+        };
+        let local_cmd = build_command(action, &state, &local_cfg).expect("local sudo builds");
+        assert_eq!(local_cmd.program, "sh");
+        assert!(local_cmd.needs_stdin_prompt);
+        assert!(local_cmd.display_command.contains("sudo make status"));
     }
 }

@@ -1,9 +1,9 @@
 use crate::askpass::AskpassBroker;
-use crate::command::BuiltCommand;
+use crate::command::{BuiltCommand, SUDO_PROMPT_MARKER};
 use eframe::egui;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -12,6 +12,7 @@ use std::thread;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunnerEvent {
     OutputLine { is_stderr: bool, text: String },
+    SudoPasswordRequested,
     Finished { exit_code: Option<i32>, cancelled: bool },
     FailedToStart(String),
 }
@@ -23,6 +24,7 @@ pub struct CommandRunner {
 
 struct ActiveTask {
     pgid: u32,
+    stdin: Option<ChildStdin>,
     cancelled: Arc<AtomicBool>,
     receiver: mpsc::Receiver<RunnerEvent>,
 }
@@ -60,7 +62,11 @@ impl CommandRunner {
 
         let mut cmd = Command::new(&built.program);
         cmd.args(&built.args)
-            .stdin(Stdio::null())
+            .stdin(if built.needs_stdin_prompt {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             // Isolate into its own process group so Stop kills `make` and child processes (`kubectl logs -f`, `ssh`).
@@ -81,6 +87,7 @@ impl CommandRunner {
             .map_err(|err| format!("Failed to spawn '{}': {err}", built.program))?;
 
         let pgid = child.id();
+        let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
@@ -124,11 +131,25 @@ impl CommandRunner {
 
         self.active = Some(ActiveTask {
             pgid,
+            stdin,
             cancelled,
             receiver: rx,
         });
 
         Ok(())
+    }
+
+    /// Writes a `sudo -S` password response and immediately closes stdin so subsequent commands see EOF.
+    pub fn provide_sudo_password(&mut self, password: Option<String>) {
+        let Some(task) = self.active.as_mut() else {
+            return;
+        };
+        if let Some(mut stdin) = task.stdin.take()
+            && let Some(pw) = password
+        {
+            let _ = writeln!(stdin, "{pw}");
+            let _ = stdin.flush();
+        }
     }
 
     /// Drains all pending events from the active command and clears active state upon completion.
@@ -165,7 +186,8 @@ impl CommandRunner {
 
     /// Requests cancellation of the active command's process group (`SIGTERM`).
     pub fn cancel(&mut self) {
-        if let Some(task) = &self.active {
+        if let Some(task) = self.active.as_mut() {
+            task.stdin.take();
             task.cancelled.store(true, Ordering::SeqCst);
             signal_process_group(task.pgid, libc::SIGTERM);
         }
@@ -174,7 +196,8 @@ impl CommandRunner {
 
 impl Drop for CommandRunner {
     fn drop(&mut self) {
-        if let Some(task) = self.active.take() {
+        if let Some(mut task) = self.active.take() {
+            task.stdin.take();
             task.cancelled.store(true, Ordering::SeqCst);
             signal_process_group(task.pgid, libc::SIGTERM);
         }
@@ -199,7 +222,12 @@ fn stream_lines<R: Read>(
                     line_buf.pop();
                 }
                 let text = String::from_utf8_lossy(&line_buf).into_owned();
-                if tx.send(RunnerEvent::OutputLine { is_stderr, text }).is_err() {
+                let event = if is_stderr && text == SUDO_PROMPT_MARKER {
+                    RunnerEvent::SudoPasswordRequested
+                } else {
+                    RunnerEvent::OutputLine { is_stderr, text }
+                };
+                if tx.send(event).is_err() {
                     break;
                 }
                 if let Some(ctx) = egui_ctx {
@@ -243,6 +271,7 @@ mod tests {
                 "echo hello_out; echo hello_err >&2; exit 3".to_owned(),
             ],
             cwd: None,
+            needs_stdin_prompt: false,
             display_command: "sh ...".to_owned(),
         };
 
@@ -276,12 +305,51 @@ mod tests {
     }
 
     #[test]
+    fn sudo_prompt_marker_triggers_request_and_pipes_password_then_closes_stdin() {
+        let mut runner = CommandRunner::new();
+        let cmd = BuiltCommand {
+            program: "sh".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                format!("echo '{SUDO_PROMPT_MARKER}' >&2; read pw; echo \"got:$pw\""),
+            ],
+            cwd: None,
+            needs_stdin_prompt: true,
+            display_command: "sh sudo sim".to_owned(),
+        };
+
+        runner.start(&cmd, None, None).expect("command should start");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_prompt = false;
+        let mut collected = Vec::new();
+
+        while runner.is_running() && Instant::now() < deadline {
+            for ev in runner.poll() {
+                if matches!(ev, RunnerEvent::SudoPasswordRequested) {
+                    saw_prompt = true;
+                    runner.provide_sudo_password(Some("my-sudo-pass".to_owned()));
+                } else {
+                    collected.push(ev);
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        collected.extend(runner.poll());
+
+        assert!(saw_prompt);
+        assert!(collected.iter().any(|e| {
+            matches!(e, RunnerEvent::OutputLine { is_stderr: false, text } if text == "got:my-sudo-pass")
+        }));
+    }
+
+    #[test]
     fn cancel_terminates_long_running_process_group() {
         let mut runner = CommandRunner::new();
         let cmd = BuiltCommand {
             program: "sh".to_owned(),
             args: vec!["-c".to_owned(), "sleep 30".to_owned()],
             cwd: None,
+            needs_stdin_prompt: false,
             display_command: "sleep 30".to_owned(),
         };
 
