@@ -19,3 +19,6 @@ charts/*/charts/
 *.swo
 *~
 .DS_Store
+
+# Rust build artifacts
+tools/homelab-gui/target/

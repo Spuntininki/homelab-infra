@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <linearGradient id="hexGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#2dd4bf"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded squircle badge -->
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#bgGrad)" stroke="#38bdf8" stroke-opacity="0.35" stroke-width="4"/>
+
+  <!-- Cluster hexagon frame -->
+  <polygon
+    points="128,36 206,81 206,175 128,220 50,175 50,81"
+    fill="#0b1220"
+    stroke="url(#hexGrad)"
+    stroke-width="10"
+    stroke-linejoin="round"/>
+
+  <!-- Top node beacon -->
+  <circle cx="128" cy="36" r="10" fill="#22d3ee"/>
+  <circle cx="128" cy="36" r="5" fill="#ecfeff"/>
+
+  <!-- Rack blade 1 -->
+  <rect x="76" y="88" width="104" height="30" rx="7" fill="#1e293b" stroke="#475569" stroke-width="3"/>
+  <circle cx="94" cy="103" r="5.5" fill="#34d399"/>
+  <rect x="112" y="100" width="52" height="6" rx="3" fill="#38bdf8" fill-opacity="0.75"/>
+
+  <!-- Rack blade 2 -->
+  <rect x="76" y="132" width="104" height="36" rx="7" fill="#1e293b" stroke="#475569" stroke-width="3"/>
+  <circle cx="94" cy="150" r="5.5" fill="#38bdf8"/>
+  <!-- Ops terminal chevron >_ -->
+  <polyline points="116,143 128,150 116,157" fill="none" stroke="#f8fafc" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="136" y1="157" x2="156" y2="157" stroke="#2dd4bf" stroke-width="4.5" stroke-linecap="round"/>
+</svg>
